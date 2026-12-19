@@ -3,6 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 const BOT_TOKEN = Deno.env.get("BOT_TOKEN") ?? "";
+const GEMINI_KEY_FALLBACK = Deno.env.get("GEMINI_API_KEY") ?? "";
 const OWNER_ID = Number(Deno.env.get("OWNER_ID") ?? "7999822666");
 const WEBHOOK_SECRET = Deno.env.get("WEBHOOK_SECRET") ?? "";
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
@@ -130,11 +131,12 @@ async function showChannels(chat: number, message?: number) {
 }
 async function showApi(chat: number, message?: number) {
   const s = await settings();
-  const configured = Boolean(s.gemini_api_key || s.api_key);
-  const model = s.gemini_model || "gemini-2.5-flash";
-  const text = `✨ <b>راستی‌آزمایی هوشمند Gemini</b>\n\nکلید API: ${configured ? "تنظیم شده ✅" : "تنظیم نشده"}\nمدل: <code>${esc(model)}</code>\n\nفقط خبرهای منطبق با کلمات اولیه برای بررسی به Gemini فرستاده می‌شوند؛ هر متن تا ۲۴ ساعت کش می‌شود. سقف مصرف: ۳ درخواست در هر اجرا و ۵۰ درخواست در ۲۴ ساعت.`;
+  const configured = Boolean(
+    s.gemini_api_key || s.api_key || GEMINI_KEY_FALLBACK,
+  );
+  const model = s.gemini_model || "gemini-3.5-flash-lite";
+  const text = `✨ <b>راستی‌آزمایی هوشمند Gemini</b>\n\nکلید API: ${configured ? "تنظیم شده ✅" : "تنظیم نشده؛ در Supabase Secrets با نام GEMINI_API_KEY ثبت شود"}\nمدل: <code>${esc(model)}</code>\n\nفقط خبرهای تعطیلی مدارس برای همه استان‌ها بررسی می‌شوند؛ خبرهای تهران و البرز پین می‌شوند. خبر تکراری با اطلاعات تازه به‌صورت پاسخ به اعلان قبلی فرستاده می‌شود.`;
   const kb = markup([
-    [button("🔑 ثبت/تغییر کلید Gemini", "gemini_key")],
     [
       button("🧠 تغییر مدل", "gemini_model"),
       button("🧪 تست Gemini", "api_test"),
@@ -259,12 +261,14 @@ async function callback(cb: any, updateId?: number) {
   }
   if (data === "api_test") {
     const s = await settings();
-    const apiKey = String(s.gemini_api_key || s.api_key || "");
+    const apiKey = String(
+      s.gemini_api_key || GEMINI_KEY_FALLBACK || s.api_key || "",
+    );
     if (!apiKey)
       return edit(chat, message, "اول کلید Gemini را ثبت کن.", markup([back]));
     await edit(chat, message, "🧪 در حال تست اتصال Gemini…", markup([back]));
     try {
-      const model = String(s.gemini_model || "gemini-2.5-flash");
+      const model = String(s.gemini_model || "gemini-3.5-flash-lite");
       const response = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
         {
@@ -317,12 +321,8 @@ async function callback(cb: any, updateId?: number) {
     }
   }
   const prompts: Record<string, [string, string]> = {
-    gemini_key: [
-      "کلید API هوش مصنوعی Gemini را بفرست. پیام حاوی کلید پس از ذخیره حذف می‌شود.",
-      "gemini_api_key",
-    ],
     gemini_model: [
-      "نام مدل Gemini را بفرست (پیش‌فرض کم‌هزینه و سریع: <code>gemini-2.5-flash</code>).",
+      "نام مدل Gemini را بفرست (پیش‌فرض: <code>gemini-3.5-flash-lite</code>).",
       "gemini_model",
     ],
     set_group: [
@@ -398,10 +398,19 @@ async function message(msg: any, updateId?: number) {
     details: { step: step ?? "idle", is_command: text.startsWith("/") },
   });
   if (!step) return showHome(chat);
+  if (step === "gemini_api_key") {
+    await clearState();
+    await tg("deleteMessage", { chat_id: chat, message_id: msg.message_id });
+    await send(
+      chat,
+      "برای امنیت، کلید Gemini در این چت ذخیره نمی‌شود. آن را فقط در Supabase Secrets با نام GEMINI_API_KEY ثبت کن.",
+    );
+    return showApi(chat);
+  }
   const value = text.trim();
   if (!value) return send(chat, "لطفاً یک مقدار معتبر بفرست یا /start را بزن.");
   if (step === "gemini_model" && !/^[A-Za-z0-9._-]{2,80}$/.test(value)) {
-    return send(chat, "نام مدل معتبر نیست؛ مثل gemini-2.5-flash بفرست.");
+    return send(chat, "نام مدل معتبر نیست؛ مثل gemini-3.5-flash-lite بفرست.");
   }
   if (step === "channel") {
     const username = value
@@ -449,16 +458,8 @@ async function message(msg: any, updateId?: number) {
     details: { setting: step },
   });
   await clearState();
-  if (step === "gemini_api_key")
-    await tg("deleteMessage", { chat_id: chat, message_id: msg.message_id });
-  await send(
-    chat,
-    step === "gemini_api_key"
-      ? "✅ کلید Gemini ذخیره شد؛ پیام حاوی کلید برای امنیت حذف شد."
-      : "✅ ذخیره شد.",
-  );
-  if (step === "gemini_api_key" || step === "gemini_model")
-    return showApi(chat);
+  await send(chat, "✅ ذخیره شد.");
+  if (step === "gemini_model") return showApi(chat);
   if (step === "target_group_id") return showGroup(chat);
   return showKeywords(chat);
 }

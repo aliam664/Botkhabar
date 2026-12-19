@@ -40,10 +40,22 @@ create table if not exists public.bk_announcements (
   processed_message_id bigint not null references public.bk_processed_messages(id) on delete cascade,
   group_chat_id        text not null,
   group_message_id     bigint,
+  reply_to_message_id  bigint,
+  event_key            text,
+  province             text,
+  event_date           date,
+  closure_mode         text,
+  scope                text,
+  affected_areas       text[] not null default '{}',
+  effective_time       text,
+  announcement_type    text not null default 'new' check (announcement_type in ('new', 'update')),
   status               text not null default 'sent', -- sent|failed
   error                text,
   sent_at              timestamptz not null default now()
 );
+create index if not exists bk_announcements_event_idx
+  on public.bk_announcements (event_key, sent_at desc)
+  where status = 'sent';
 
 -- Tunable settings (keywords, API, target group) — editable from the bot panel
 create table if not exists public.bk_settings (
@@ -80,12 +92,12 @@ create index if not exists bk_event_logs_type_idx on public.bk_event_logs (event
 
 insert into public.bk_settings (key, value) values
   ('closure_keywords',  '["تعطیل","تعطیلی","تعطیل شد","تعطیل است","تعطیل می‌شود","تعطیل میشود"]'::jsonb),
-  ('province_keywords', '["تهران","البرز","کرج"]'::jsonb),
+  ('province_keywords', '["آذربایجان شرقی","آذربایجان غربی","اردبیل","اصفهان","البرز","ایلام","بوشهر","تهران","چهارمحال و بختیاری","خراسان جنوبی","خراسان رضوی","خراسان شمالی","خوزستان","زنجان","سمنان","سیستان و بلوچستان","فارس","قزوین","قم","کردستان","کرمان","کرمانشاه","کهگیلویه و بویراحمد","گلستان","گیلان","لرستان","مازندران","مرکزی","هرمزگان","همدان","یزد","کرج"]'::jsonb),
   ('school_keywords',   '["مدرسه","مدارس","آموزش و پرورش","آموزش‌وپرورش","امتحان","دانش‌آموز","دانش آموز"]'::jsonb),
   ('api_url',           '""'::jsonb), -- legacy; Gemini integration uses gemini_model and gemini_api_key
   ('api_key',           '""'::jsonb), -- legacy compatibility
   ('gemini_api_key',    '""'::jsonb),
-  ('gemini_model',      '"gemini-2.5-flash"'::jsonb),
+  ('gemini_model',      '"gemini-3.5-flash-lite"'::jsonb),
   ('target_group_id',   '""'::jsonb)
 on conflict (key) do nothing;
 
