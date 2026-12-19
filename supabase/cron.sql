@@ -1,11 +1,14 @@
--- Botkhabar — schedule the deployed check-closures Edge Function.
--- The project job was created in TikTacProject (job id 5) and runs each minute.
--- check-closures currently has verify_jwt=false, so pg_net calls it without a JWT.
--- Before enabling the bot token, protect this endpoint with a shared cron secret
--- (checked by the function and supplied from Supabase Vault in this job).
+-- Botkhabar scheduled check. CRON_SECRET must exist in Supabase Edge Function Secrets
+-- and the matching value must be stored in Supabase Vault as botkhabar_cron_secret.
+-- The Edge Function validates x-bk-cron-secret before doing any work.
 
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
+
+-- Make this script safe to rerun: remove any prior job with this name.
+select cron.unschedule(jobid)
+from cron.job
+where jobname = 'botkhabar-check-closures';
 
 select cron.schedule(
   'botkhabar-check-closures',
@@ -13,13 +16,20 @@ select cron.schedule(
   $cron$
     select net.http_post(
       url := 'https://vnnjrnpgyvtuuqkaiyut.supabase.co/functions/v1/check-closures',
-      headers := '{"Content-Type":"application/json"}'::jsonb,
+      headers := jsonb_build_object(
+        'Content-Type', 'application/json',
+        'x-bk-cron-secret', (
+          select decrypted_secret
+          from vault.decrypted_secrets
+          where name = 'botkhabar_cron_secret'
+          limit 1
+        )
+      ),
       body := '{}'::jsonb
     );
   $cron$
 );
 
--- Verify scheduled job:
+-- Verify job and recent executions:
 -- select jobid, jobname, schedule, active from cron.job where jobname = 'botkhabar-check-closures';
--- Inspect recent runs:
--- select jobid, status, return_message, start_time from cron.job_run_details where jobid = 5 order by start_time desc limit 5;
+-- select jobid, status, return_message, start_time from cron.job_run_details order by start_time desc limit 10;

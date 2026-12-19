@@ -63,8 +63,10 @@ insert into public.bk_settings (key, value) values
   ('closure_keywords',  '["تعطیل","تعطیلی","تعطیل شد","تعطیل است","تعطیل می‌شود","تعطیل میشود"]'::jsonb),
   ('province_keywords', '["تهران","البرز","کرج"]'::jsonb),
   ('school_keywords',   '["مدرسه","مدارس","آموزش و پرورش","آموزش‌وپرورش","امتحان","دانش‌آموز","دانش آموز"]'::jsonb),
-  ('api_url',           '""'::jsonb),
-  ('api_key',           '""'::jsonb),
+  ('api_url',           '""'::jsonb), -- legacy; Gemini integration uses gemini_model and gemini_api_key
+  ('api_key',           '""'::jsonb), -- legacy compatibility
+  ('gemini_api_key',    '""'::jsonb),
+  ('gemini_model',      '"gemini-2.5-flash"'::jsonb),
   ('target_group_id',   '""'::jsonb)
 on conflict (key) do nothing;
 
