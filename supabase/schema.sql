@@ -1,0 +1,77 @@
+-- ============================================================
+-- Botkhabar — database schema
+-- Run this once in the Supabase SQL editor (or `supabase db push`).
+-- Tables are prefixed with bk_ so they never collide with other
+-- projects sharing the same database.
+-- ============================================================
+
+-- Channels we monitor (public Telegram channels, username without @)
+create table if not exists public.bk_channels (
+  id              bigint generated always as identity primary key,
+  username        text not null unique,
+  title           text,
+  is_active       boolean not null default true,
+  last_message_id bigint not null default 0,   -- 0 = not baselined yet
+  created_at      timestamptz not null default now()
+);
+
+-- Every message we have seen (dedup + audit trail)
+create table if not exists public.bk_processed_messages (
+  id                  bigint generated always as identity primary key,
+  channel_id          bigint not null references public.bk_channels(id) on delete cascade,
+  message_id          bigint not null,
+  message_url         text,
+  text                text,
+  text_hash           text,                     -- sha256 of normalized text (cross-channel dedup)
+  matched             boolean not null default false,
+  matched_keywords    text[] not null default '{}',
+  verification_status text not null default 'pending', -- pending|verified|rejected|duplicate|skipped
+  verification_response jsonb,
+  created_at          timestamptz not null default now(),
+  unique (channel_id, message_id)
+);
+
+create index if not exists bk_processed_messages_hash_idx
+  on public.bk_processed_messages (text_hash, created_at);
+
+-- Announcements actually sent to the group
+create table if not exists public.bk_announcements (
+  id                   bigint generated always as identity primary key,
+  processed_message_id bigint not null references public.bk_processed_messages(id) on delete cascade,
+  group_chat_id        text not null,
+  group_message_id     bigint,
+  status               text not null default 'sent', -- sent|failed
+  error                text,
+  sent_at              timestamptz not null default now()
+);
+
+-- Tunable settings (keywords, API, target group) — editable from the bot panel
+create table if not exists public.bk_settings (
+  key   text primary key,
+  value jsonb not null
+);
+
+-- Admin-bot conversation state (one row per admin)
+create table if not exists public.bk_bot_state (
+  user_id    bigint primary key,
+  step       text not null,
+  data       jsonb not null default '{}',
+  updated_at timestamptz not null default now()
+);
+
+insert into public.bk_settings (key, value) values
+  ('closure_keywords',  '["تعطیل","تعطیلی","تعطیل شد","تعطیل است","تعطیل می‌شود","تعطیل میشود"]'::jsonb),
+  ('province_keywords', '["تهران","البرز","کرج"]'::jsonb),
+  ('school_keywords',   '["مدرسه","مدارس","آموزش و پرورش","آموزش‌وپرورش","امتحان","دانش‌آموز","دانش آموز"]'::jsonb),
+  ('api_url',           '""'::jsonb),
+  ('api_key',           '""'::jsonb),
+  ('target_group_id',   '""'::jsonb)
+on conflict (key) do nothing;
+
+-- Lock the tables down: the Edge Functions talk with the service-role key
+-- (which bypasses RLS), so no anon/authenticated policies are needed.
+alter table public.bk_channels            enable row level security;
+alter table public.bk_processed_messages  enable row level security;
+alter table public.bk_announcements       enable row level security;
+alter table public.bk_settings            enable row level security;
+alter table public.bk_bot_state           enable row level security;
