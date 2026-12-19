@@ -642,6 +642,7 @@ Deno.serve(async (request) => {
       let processedThrough = channel.last_message_id;
 
       for (const message of fresh) {
+        const cursorBeforeMessage = processedThrough;
         const closureHits = matches(message.text, closureWords);
         const regionHits = matches(message.text, regionWords);
         const schoolHits = matches(message.text, schoolWords);
@@ -676,7 +677,7 @@ Deno.serve(async (request) => {
           : cached
             ? "duplicate"
             : "pending";
-        const { data: inserted, error: insertError } = await supabase
+        const { data: newProcessed, error: insertError } = await supabase
           .from("bk_processed_messages")
           .insert({
             channel_id: channel.id,
@@ -691,10 +692,49 @@ Deno.serve(async (request) => {
           })
           .select("id")
           .single();
+        let inserted = newProcessed;
         if (insertError) {
-          // Already seen in this channel: do not spend an API request again.
-          processedThrough = message.id;
-          continue;
+          const { data: existing, error: existingError } = await supabase
+            .from("bk_processed_messages")
+            .select("id,verification_status")
+            .eq("channel_id", channel.id)
+            .eq("message_id", message.id)
+            .maybeSingle();
+          if (existingError) throw existingError;
+          if (!existing) {
+            // The insert may have failed transiently rather than on a duplicate.
+            // Leave the cursor untouched so this message is attempted next run.
+            processedThrough = cursorBeforeMessage;
+            await logEvent({
+              runId,
+              eventType: "message_insert_retry_scheduled",
+              level: "error",
+              summary: "ذخیره پیام ناموفق بود؛ برای اجرای بعدی نگه داشته شد.",
+              channelId: channel.id,
+              details: {
+                message_id: message.id,
+                error_code: insertError.code ?? null,
+              },
+            });
+            break;
+          }
+          const retryable = ["pending", "error"].includes(
+            existing.verification_status ?? "",
+          );
+          if (!isCandidate || !retryable) {
+            // Already handled in this channel: do not spend an API request again.
+            processedThrough = message.id;
+            continue;
+          }
+          inserted = existing;
+          const { error: resetError } = await supabase
+            .from("bk_processed_messages")
+            .update({
+              verification_status: "pending",
+              verification_response: null,
+            })
+            .eq("id", existing.id);
+          if (resetError) throw resetError;
         }
         processedThrough = message.id;
         if (!isCandidate) continue;
@@ -742,13 +782,30 @@ Deno.serve(async (request) => {
           details: { approved: verdict.approved, model },
         });
         if (!verdict.approved) {
-          await supabase
+          const { error: verificationUpdateError } = await supabase
             .from("bk_processed_messages")
             .update({
               verification_status: verificationStatus,
               verification_response: verdict.response,
             })
             .eq("id", inserted.id);
+          if (verificationUpdateError) throw verificationUpdateError;
+          if (verificationStatus === "error") {
+            // Keep the failed candidate at the cursor so a transient Gemini/API
+            // outage is retried on the next cron run rather than silently lost.
+            processedThrough = cursorBeforeMessage;
+            await logEvent({
+              runId,
+              eventType: "verification_retry_scheduled",
+              level: "warn",
+              summary:
+                "راستی‌آزمایی ناموفق بود؛ پیام برای اجرای بعدی نگه داشته شد.",
+              channelId: channel.id,
+              processedMessageId: inserted.id,
+              details: { message_id: message.id },
+            });
+            break;
+          }
           continue;
         }
 
