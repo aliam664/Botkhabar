@@ -7,6 +7,33 @@ const OWNER_ID = Number(Deno.env.get("OWNER_ID") ?? "7999822666");
 const WEBHOOK_SECRET = Deno.env.get("WEBHOOK_SECRET") ?? "";
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
 
+async function logEvent(event: {
+  eventType: string;
+  level?: "debug" | "info" | "warn" | "error";
+  summary: string;
+  updateId?: number | null;
+  details?: Record<string, unknown>;
+}) {
+  try {
+    const { error } = await supabase.from("bk_event_logs").insert({
+      event_type: event.eventType,
+      level: event.level ?? "info",
+      source: "bot-webhook",
+      summary: event.summary.slice(0, 500),
+      telegram_update_id: event.updateId ?? null,
+      details: event.details ?? {},
+    });
+    if (error)
+      console.error("audit log insert failed", event.eventType, error.message);
+  } catch (error) {
+    console.error(
+      "audit log exception",
+      event.eventType,
+      error instanceof Error ? error.name : "unknown",
+    );
+  }
+}
+
 async function tg(method: string, body: Record<string, unknown>): Promise<any> {
   const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
     method: "POST",
@@ -135,7 +162,7 @@ async function showGroup(chat: number, message?: number) {
   return message ? edit(chat, message, text, kb) : send(chat, text, kb);
 }
 async function showStatus(chat: number, message?: number) {
-  const [channels, messages, announcements] = await Promise.all([
+  const [channels, messages, announcements, events] = await Promise.all([
     supabase.from("bk_channels").select("id", { count: "exact", head: true }),
     supabase
       .from("bk_processed_messages")
@@ -143,8 +170,27 @@ async function showStatus(chat: number, message?: number) {
     supabase
       .from("bk_announcements")
       .select("id", { count: "exact", head: true }),
+    supabase
+      .from("bk_event_logs")
+      .select("created_at,level,summary,event_type")
+      .order("created_at", { ascending: false })
+      .limit(6),
   ]);
-  const text = `📊 <b>وضعیت</b>\n\nکانال‌ها: ${channels.count ?? 0}\nپیام‌های بررسی‌شده: ${messages.count ?? 0}\nاطلاعیه‌ها: ${announcements.count ?? 0}\nبررسی خودکار: هر دقیقه`;
+  const levelIcon: Record<string, string> = {
+    info: "ℹ️",
+    warn: "⚠️",
+    error: "❌",
+    debug: "🔹",
+  };
+  const recentEvents = (events.data ?? []).map((event) => {
+    const when = new Date(event.created_at).toLocaleString("fa-IR", {
+      dateStyle: "short",
+      timeStyle: "short",
+      timeZone: "Asia/Tehran",
+    });
+    return `${levelIcon[event.level] ?? "•"} ${esc(event.summary)} <i>(${when})</i>`;
+  });
+  const text = `📊 <b>وضعیت</b>\n\nکانال‌ها: ${channels.count ?? 0}\nپیام‌های بررسی‌شده: ${messages.count ?? 0}\nاطلاعیه‌ها: ${announcements.count ?? 0}\nبررسی خودکار: هر دقیقه\n\n<b>رویدادهای اخیر</b>\n${recentEvents.length ? recentEvents.join("\n") : "هنوز رویدادی ثبت نشده."}`;
   return message
     ? edit(chat, message, text, markup([back]))
     : send(chat, text, markup([back]));
@@ -159,10 +205,16 @@ async function showTest(chat: number, message?: number) {
   return message ? edit(chat, message, text, kb) : send(chat, text, kb);
 }
 
-async function callback(cb: any) {
+async function callback(cb: any, updateId?: number) {
   const chat = cb.message?.chat?.id;
   const message = cb.message?.message_id;
   const data = String(cb.data ?? "");
+  await logEvent({
+    eventType: "admin_callback",
+    updateId,
+    summary: "کنش پنل مدیریتی دریافت شد.",
+    details: { action: data.split(":")[0] || "unknown" },
+  });
   await answer(cb.id);
   if (!chat || !message) return;
   if (data === "menu" || data === "cancel") {
@@ -327,7 +379,7 @@ async function callback(cb: any) {
   }
 }
 
-async function message(msg: any) {
+async function message(msg: any, updateId?: number) {
   const chat = msg.chat?.id;
   if (!chat || msg.chat?.type !== "private") return;
   const text = String(msg.text ?? "");
@@ -339,6 +391,12 @@ async function message(msg: any) {
       return showHome(chat);
   }
   const step = await getState();
+  await logEvent({
+    eventType: "admin_message_received",
+    updateId,
+    summary: "پیام مدیریتی دریافت شد؛ متن پیام ثبت نشده است.",
+    details: { step: step ?? "idle", is_command: text.startsWith("/") },
+  });
   if (!step) return showHome(chat);
   const value = text.trim();
   if (!value) return send(chat, "لطفاً یک مقدار معتبر بفرست یا /start را بزن.");
@@ -355,6 +413,13 @@ async function message(msg: any) {
       .from("bk_channels")
       .insert({ username, title: username });
     await clearState();
+    await logEvent({
+      eventType: error ? "channel_add_failed" : "channel_added",
+      level: error ? "error" : "info",
+      updateId,
+      summary: error ? "افزودن کانال ناموفق بود." : "کانال جدید اضافه شد.",
+      details: { error_code: error?.code ?? null },
+    });
     if (error) await send(chat, `⚠️ ذخیره نشد: ${esc(error.message)}`);
     else
       await send(
@@ -377,6 +442,12 @@ async function message(msg: any) {
           .filter(Boolean)
       : value,
   );
+  await logEvent({
+    eventType: "setting_updated",
+    updateId,
+    summary: "تنظیمات ربات به‌روزرسانی شد؛ مقدار در لاگ ذخیره نشده است.",
+    details: { setting: step },
+  });
   await clearState();
   if (step === "gemini_api_key")
     await tg("deleteMessage", { chat_id: chat, message_id: msg.message_id });
@@ -397,22 +468,74 @@ Deno.serve(async (req) => {
     if (
       WEBHOOK_SECRET &&
       req.headers.get("x-telegram-bot-api-secret-token") !== WEBHOOK_SECRET
-    )
+    ) {
+      await logEvent({
+        eventType: "webhook_auth_rejected",
+        level: "warn",
+        summary: "درخواست webhook با secret نامعتبر رد شد.",
+      });
       return new Response("forbidden", { status: 403 });
+    }
     const update = await req.json().catch(() => null);
-    if (!update) return new Response("ok");
+    if (!update) {
+      await logEvent({
+        eventType: "webhook_invalid_payload",
+        level: "warn",
+        summary: "بدنه webhook معتبر نبود.",
+      });
+      return new Response("ok");
+    }
+    const updateId = Number.isSafeInteger(update.update_id)
+      ? update.update_id
+      : null;
+    const updateType = update.callback_query
+      ? "callback_query"
+      : update.message
+        ? "message"
+        : "other";
+    await logEvent({
+      eventType: "webhook_update_received",
+      updateId,
+      summary: "به‌روزرسانی تلگرام دریافت شد.",
+      details: { update_type: updateType },
+    });
     if (update.callback_query) {
-      if (update.callback_query.from?.id !== OWNER_ID)
+      if (update.callback_query.from?.id !== OWNER_ID) {
+        await logEvent({
+          eventType: "unauthorized_admin_action",
+          level: "warn",
+          updateId,
+          summary: "درخواست پنل از کاربر غیرمجاز رد شد.",
+          details: { update_type: updateType },
+        });
         await answer(update.callback_query.id, "⛔ دسترسی ندارید");
-      else await callback(update.callback_query);
+      } else await callback(update.callback_query, updateId ?? undefined);
     } else if (update.message) {
-      if (update.message.from?.id === OWNER_ID) await message(update.message);
-      else if (String(update.message.text ?? "").startsWith("/start"))
+      if (update.message.from?.id === OWNER_ID)
+        await message(update.message, updateId ?? undefined);
+      else if (String(update.message.text ?? "").startsWith("/start")) {
+        await logEvent({
+          eventType: "unauthorized_admin_action",
+          level: "warn",
+          updateId,
+          summary: "فرمان شروع پنل از کاربر غیرمجاز رد شد.",
+          details: { update_type: updateType },
+        });
         await send(update.message.chat.id, "⛔ این پنل خصوصی است.");
+      }
     }
     return new Response("ok");
   } catch (error) {
-    console.error("webhook error", error);
+    await logEvent({
+      eventType: "webhook_failed",
+      level: "error",
+      summary: "پردازش webhook با خطا مواجه شد.",
+      details: { error_name: error instanceof Error ? error.name : "unknown" },
+    });
+    console.error(
+      "webhook error",
+      error instanceof Error ? error.name : "unknown",
+    );
     return new Response("ok");
   }
 });

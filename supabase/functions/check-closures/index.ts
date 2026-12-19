@@ -12,6 +12,38 @@ const MAX_GEMINI_CALLS_PER_24H = 50;
 const CACHE_HOURS = 24;
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
 
+async function logEvent(event: {
+  runId?: string;
+  eventType: string;
+  level?: "debug" | "info" | "warn" | "error";
+  source?: string;
+  summary: string;
+  channelId?: number | null;
+  processedMessageId?: number | null;
+  details?: Record<string, unknown>;
+}) {
+  try {
+    const { error } = await supabase.from("bk_event_logs").insert({
+      run_id: event.runId ?? null,
+      event_type: event.eventType,
+      level: event.level ?? "info",
+      source: event.source ?? "check-closures",
+      summary: event.summary.slice(0, 500),
+      channel_id: event.channelId ?? null,
+      processed_message_id: event.processedMessageId ?? null,
+      details: event.details ?? {},
+    });
+    if (error)
+      console.error("audit log insert failed", event.eventType, error.message);
+  } catch (error) {
+    console.error(
+      "audit log exception",
+      event.eventType,
+      error instanceof Error ? error.name : "unknown",
+    );
+  }
+}
+
 function normalizeFa(text: string): string {
   return text
     .replace(/[يى]/g, "ی")
@@ -281,6 +313,7 @@ Deno.serve(async (request) => {
     request.headers.get("Authorization") === `Bearer ${SERVICE_KEY}`;
   if (!cronAuthorized && !ownerPanelAuthorized)
     return json({ ok: false, error: "unauthorized" }, 401);
+  const runId = crypto.randomUUID();
   const stats = {
     channels: 0,
     checked: 0,
@@ -290,12 +323,24 @@ Deno.serve(async (request) => {
     cached_duplicates: 0,
     announced: 0,
   };
+  await logEvent({
+    runId,
+    eventType: "poll_started",
+    summary: "بررسی زمان‌بندی‌شده شروع شد.",
+  });
   try {
-    if (!BOT_TOKEN)
+    if (!BOT_TOKEN) {
+      await logEvent({
+        runId,
+        eventType: "configuration_error",
+        level: "error",
+        summary: "توکن ربات تنظیم نشده است.",
+      });
       return json(
         { ok: false, error: "BOT_TOKEN secret is not set", ...stats },
         503,
       );
+    }
     const { data: rows, error: settingsError } = await supabase
       .from("bk_settings")
       .select("*");
@@ -306,7 +351,13 @@ Deno.serve(async (request) => {
     const apiKey = String(settings.gemini_api_key || GEMINI_KEY_FALLBACK || "");
     const model = String(settings.gemini_model || DEFAULT_MODEL);
     const groupId = String(settings.target_group_id || ENV_GROUP_ID || "");
-    if (!apiKey)
+    if (!apiKey) {
+      await logEvent({
+        runId,
+        eventType: "configuration_error",
+        level: "warn",
+        summary: "کلید Gemini تنظیم نشده است.",
+      });
       return json(
         {
           ok: false,
@@ -315,7 +366,14 @@ Deno.serve(async (request) => {
         },
         503,
       );
-    if (!groupId)
+    }
+    if (!groupId) {
+      await logEvent({
+        runId,
+        eventType: "configuration_error",
+        level: "warn",
+        summary: "گروه مقصد تنظیم نشده است.",
+      });
       return json(
         {
           ok: false,
@@ -324,6 +382,7 @@ Deno.serve(async (request) => {
         },
         503,
       );
+    }
 
     const dailySince = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
     const { count: previousCalls, error: usageError } = await supabase
@@ -357,6 +416,12 @@ Deno.serve(async (request) => {
       .select("*")
       .eq("is_active", true);
     if (channelsError) throw channelsError;
+    await logEvent({
+      runId,
+      eventType: "channels_loaded",
+      summary: `تعداد کانال‌های فعال: ${channels?.length ?? 0}.`,
+      details: { count: channels?.length ?? 0 },
+    });
     const cacheSince = new Date(
       Date.now() - CACHE_HOURS * 3600 * 1000,
     ).toISOString();
@@ -369,13 +434,40 @@ Deno.serve(async (request) => {
           signal: AbortSignal.timeout(10000),
           headers: { "User-Agent": "Mozilla/5.0 (compatible; Botkhabar/2.0)" },
         });
-        if (!response.ok) continue;
+        if (!response.ok) {
+          await logEvent({
+            runId,
+            eventType: "channel_fetch_failed",
+            level: "warn",
+            summary: `خواندن کانال @${channel.username} ناموفق بود.`,
+            channelId: channel.id,
+            details: { http_status: response.status },
+          });
+          continue;
+        }
         page = await response.text();
-      } catch {
+      } catch (error) {
+        await logEvent({
+          runId,
+          eventType: "channel_fetch_failed",
+          level: "warn",
+          summary: `خطای شبکه هنگام خواندن @${channel.username}.`,
+          channelId: channel.id,
+          details: {
+            error_name: error instanceof Error ? error.name : "unknown",
+          },
+        });
         continue;
       }
 
       const messages = parseChannelPage(page, channel.username);
+      await logEvent({
+        runId,
+        eventType: "channel_fetched",
+        summary: `کانال @${channel.username} بررسی شد.`,
+        channelId: channel.id,
+        details: { parsed_posts: messages.length },
+      });
       if (!messages.length) continue;
       const maxId = Math.max(...messages.map((message) => message.id));
       if (!channel.last_message_id) {
@@ -383,6 +475,13 @@ Deno.serve(async (request) => {
           .from("bk_channels")
           .update({ last_message_id: maxId })
           .eq("id", channel.id);
+        await logEvent({
+          runId,
+          eventType: "channel_baselined",
+          summary: `نقطه شروع کانال @${channel.username} ثبت شد؛ پیام قدیمی ارسال نشد.`,
+          channelId: channel.id,
+          details: { last_message_id: maxId },
+        });
         continue;
       }
       const fresh = messages
@@ -450,6 +549,21 @@ Deno.serve(async (request) => {
         processedThrough = message.id;
         if (!isCandidate) continue;
         stats.matched++;
+        await logEvent({
+          runId,
+          eventType: "candidate_matched",
+          summary: `خبر واجد شرایط اولیه در @${channel.username} یافت شد.`,
+          channelId: channel.id,
+          processedMessageId: inserted.id,
+          details: {
+            message_id: message.id,
+            matched_keyword_count: [
+              ...closureHits,
+              ...regionHits,
+              ...schoolHits,
+            ].length,
+          },
+        });
         if (cached) {
           stats.cached_duplicates++;
           continue;
@@ -475,6 +589,15 @@ Deno.serve(async (request) => {
             verification_response: verdict.response,
           })
           .eq("id", inserted.id);
+        await logEvent({
+          runId,
+          eventType: "verification_completed",
+          level: verificationStatus === "error" ? "error" : "info",
+          summary: `راستی‌آزمایی Gemini پایان یافت: ${verificationStatus}.`,
+          channelId: channel.id,
+          processedMessageId: inserted.id,
+          details: { approved: verdict.approved, model },
+        });
         if (!verdict.approved) continue;
 
         const sent = await tg("sendMessage", {
@@ -483,6 +606,20 @@ Deno.serve(async (request) => {
           parse_mode: "HTML",
         });
         const groupMessageId = sent?.result?.message_id ?? null;
+        await logEvent({
+          runId,
+          eventType: sent?.ok ? "announcement_sent" : "announcement_failed",
+          level: sent?.ok ? "info" : "error",
+          summary: sent?.ok
+            ? "اطلاعیه به گروه ارسال شد."
+            : "ارسال اطلاعیه به گروه ناموفق بود.",
+          channelId: channel.id,
+          processedMessageId: inserted.id,
+          details: {
+            telegram_message_id: groupMessageId,
+            error_code: sent?.error_code ?? null,
+          },
+        });
         await supabase.from("bk_announcements").insert({
           processed_message_id: inserted.id,
           group_chat_id: groupId,
@@ -492,10 +629,26 @@ Deno.serve(async (request) => {
         });
         if (sent?.ok) {
           stats.announced++;
-          await tg("pinChatMessage", {
+          const pinned = await tg("pinChatMessage", {
             chat_id: groupId,
             message_id: groupMessageId,
             disable_notification: false,
+          });
+          await logEvent({
+            runId,
+            eventType: pinned?.ok
+              ? "announcement_pinned"
+              : "announcement_pin_failed",
+            level: pinned?.ok ? "info" : "warn",
+            summary: pinned?.ok
+              ? "اطلاعیه در گروه پین شد."
+              : "پین‌کردن اطلاعیه ناموفق بود.",
+            channelId: channel.id,
+            processedMessageId: inserted.id,
+            details: {
+              telegram_message_id: groupMessageId,
+              error_code: pinned?.error_code ?? null,
+            },
           });
         }
       }
@@ -509,8 +662,27 @@ Deno.serve(async (request) => {
       )
         break;
     }
-    return json({ ok: true, ...stats });
+    await logEvent({
+      runId,
+      eventType: "poll_completed",
+      summary: "بررسی زمان‌بندی‌شده پایان یافت.",
+      details: stats,
+    });
+    return json({ ok: true, run_id: runId, ...stats });
   } catch (error) {
-    return json({ ok: false, error: String(error), ...stats }, 500);
+    await logEvent({
+      runId,
+      eventType: "poll_failed",
+      level: "error",
+      summary: "اجرای بررسی با خطا متوقف شد.",
+      details: {
+        error_name: error instanceof Error ? error.name : "unknown",
+        ...stats,
+      },
+    });
+    return json(
+      { ok: false, error: String(error), run_id: runId, ...stats },
+      500,
+    );
   }
 });
