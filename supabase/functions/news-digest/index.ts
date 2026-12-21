@@ -7,6 +7,7 @@ const CRON_SECRET = Deno.env.get("CRON_SECRET") ?? "";
 const GEMINI_KEY_FALLBACK = Deno.env.get("GEMINI_API_KEY") ?? "";
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const MAX_DIGEST_API_CALLS_PER_24H = 32;
+const MAX_DIGEST_TOKENS_PER_24H = 100_000;
 const MAX_CHUNK_CHARS = 28_000;
 const MAX_POSTS_PER_WINDOW = 1_000;
 const TEHRAN_OFFSET_MS = 210 * 60 * 1000;
@@ -371,7 +372,9 @@ async function processScheduledDigest() {
 
   const { data: existing, error: existingError } = await supabase
     .from("bk_digests")
-    .select("id,status,summary_html,api_calls,created_at")
+    .select(
+      "id,status,summary_html,api_calls,prompt_tokens,output_tokens,created_at",
+    )
     .eq("period_start", periodStart.toISOString())
     .eq("period_end", periodEnd.toISOString())
     .maybeSingle();
@@ -456,17 +459,23 @@ async function processScheduledDigest() {
 
   const { data: recentDigestRuns, error: callsError } = await supabase
     .from("bk_digests")
-    .select("api_calls")
+    .select("api_calls,prompt_tokens,output_tokens")
     .gte("created_at", new Date(Date.now() - 24 * 3600_000).toISOString());
   if (callsError) throw callsError;
   const recentCalls = (recentDigestRuns ?? []).reduce(
     (sum, row) => sum + Number(row.api_calls ?? 0),
     0,
   );
+  const recentTokens = (recentDigestRuns ?? []).reduce(
+    (sum, row) =>
+      sum + Number(row.prompt_tokens ?? 0) + Number(row.output_tokens ?? 0),
+    0,
+  );
+  let tokensThisRun = 0;
   let newCallsThisRun = 0;
   let apiCalls = Number(existing?.api_calls ?? 0);
-  let promptTokens = 0;
-  let outputTokens = 0;
+  let promptTokens = Number(existing?.prompt_tokens ?? 0);
+  let outputTokens = Number(existing?.output_tokens ?? 0);
   let result: DigestResult;
   let posts: SourcePost[] = [];
   let inputPostCount = 0;
@@ -512,6 +521,14 @@ async function processScheduledDigest() {
       if (recentCalls + newCallsThisRun >= MAX_DIGEST_API_CALLS_PER_24H) {
         throw new Error("hourly digest API-call budget exhausted");
       }
+      const prompt = buildPrompt(part);
+      const estimatedTokens = Math.ceil(prompt.length / 2) + 1_300;
+      if (
+        recentTokens + tokensThisRun + estimatedTokens >
+        MAX_DIGEST_TOKENS_PER_24H
+      ) {
+        throw new Error("hourly digest token budget exhausted");
+      }
       newCallsThisRun++;
       apiCalls++;
       await setDigest(periodStart, periodEnd, {
@@ -519,13 +536,19 @@ async function processScheduledDigest() {
         updated_at: new Date().toISOString(),
       });
       const response = await callGemini(
-        buildPrompt(part),
+        prompt,
         model,
         apiKey,
         new Set(part.map((post) => post.ref)),
       );
       promptTokens += response.usage.prompt_tokens;
       outputTokens += response.usage.output_tokens;
+      tokensThisRun += response.usage.total_tokens || estimatedTokens;
+      await setDigest(periodStart, periodEnd, {
+        prompt_tokens: promptTokens,
+        output_tokens: outputTokens,
+        updated_at: new Date().toISOString(),
+      });
       results.push(response.result);
     }
     if (results.length === 1) {
@@ -556,6 +579,14 @@ async function processScheduledDigest() {
         if (recentCalls + newCallsThisRun >= MAX_DIGEST_API_CALLS_PER_24H) {
           throw new Error("hourly digest API-call budget exhausted");
         }
+        const mergePrompt = buildPrompt(candidatePosts, true);
+        const estimatedTokens = Math.ceil(mergePrompt.length / 2) + 1_300;
+        if (
+          recentTokens + tokensThisRun + estimatedTokens >
+          MAX_DIGEST_TOKENS_PER_24H
+        ) {
+          throw new Error("hourly digest token budget exhausted");
+        }
         newCallsThisRun++;
         apiCalls++;
         await setDigest(periodStart, periodEnd, {
@@ -563,13 +594,19 @@ async function processScheduledDigest() {
           updated_at: new Date().toISOString(),
         });
         const merged = await callGemini(
-          buildPrompt(candidatePosts, true),
+          mergePrompt,
           model,
           apiKey,
           new Set(candidatePosts.map((post) => post.ref)),
         );
         promptTokens += merged.usage.prompt_tokens;
         outputTokens += merged.usage.output_tokens;
+        tokensThisRun += merged.usage.total_tokens || estimatedTokens;
+        await setDigest(periodStart, periodEnd, {
+          prompt_tokens: promptTokens,
+          output_tokens: outputTokens,
+          updated_at: new Date().toISOString(),
+        });
         result = merged.result;
         posts = candidatePosts;
       }
