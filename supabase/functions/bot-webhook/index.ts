@@ -104,6 +104,7 @@ async function clearState() {
 const homeText = "🤖 <b>پنل مدیریت Botkhabar</b>\n\nبخش موردنظرت رو انتخاب کن:";
 const homeKb = () =>
   markup([
+    [button("📰 ارسال آخرین خلاصه", "latest_digest")],
     [button("📡 کانال‌ها", "channels"), button("✨ Gemini", "api")],
     [button("🔑 کلمات کلیدی", "keywords"), button("⚙️ گروه مقصد", "group")],
     [button("📊 وضعیت", "status"), button("🧪 تست", "test")],
@@ -164,20 +165,28 @@ async function showGroup(chat: number, message?: number) {
   return message ? edit(chat, message, text, kb) : send(chat, text, kb);
 }
 async function showStatus(chat: number, message?: number) {
-  const [channels, messages, announcements, events] = await Promise.all([
-    supabase.from("bk_channels").select("id", { count: "exact", head: true }),
-    supabase
-      .from("bk_processed_messages")
-      .select("id", { count: "exact", head: true }),
-    supabase
-      .from("bk_announcements")
-      .select("id", { count: "exact", head: true }),
-    supabase
-      .from("bk_event_logs")
-      .select("created_at,level,summary,event_type")
-      .order("created_at", { ascending: false })
-      .limit(6),
-  ]);
+  const [channels, messages, announcements, events, digest] = await Promise.all(
+    [
+      supabase.from("bk_channels").select("id", { count: "exact", head: true }),
+      supabase
+        .from("bk_processed_messages")
+        .select("id", { count: "exact", head: true }),
+      supabase
+        .from("bk_announcements")
+        .select("id", { count: "exact", head: true }),
+      supabase
+        .from("bk_event_logs")
+        .select("created_at,level,summary,event_type")
+        .order("created_at", { ascending: false })
+        .limit(6),
+      supabase
+        .from("bk_digests")
+        .select("status,period_end,source_count,prompt_tokens,output_tokens")
+        .order("period_end", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ],
+  );
   const levelIcon: Record<string, string> = {
     info: "ℹ️",
     warn: "⚠️",
@@ -192,7 +201,10 @@ async function showStatus(chat: number, message?: number) {
     });
     return `${levelIcon[event.level] ?? "•"} ${esc(event.summary)} <i>(${when})</i>`;
   });
-  const text = `📊 <b>وضعیت</b>\n\nکانال‌ها: ${channels.count ?? 0}\nپیام‌های بررسی‌شده: ${messages.count ?? 0}\nاطلاعیه‌ها: ${announcements.count ?? 0}\nبررسی خودکار: هر دقیقه\n\n<b>رویدادهای اخیر</b>\n${recentEvents.length ? recentEvents.join("\n") : "هنوز رویدادی ثبت نشده."}`;
+  const latestDigest = digest.data
+    ? `${esc(digest.data.status)}؛ ${digest.data.source_count} پیام، ${digest.data.prompt_tokens + digest.data.output_tokens} توکن`
+    : "هنوز ساخته نشده";
+  const text = `📊 <b>وضعیت</b>\n\nکانال‌ها: ${channels.count ?? 0}\nپیام‌های بررسی‌شده: ${messages.count ?? 0}\nاطلاعیه‌ها: ${announcements.count ?? 0}\nپایش تعطیلی: هر دقیقه\nخلاصهٔ خبرها: هر ساعت — ${latestDigest}\n\n<b>رویدادهای اخیر</b>\n${recentEvents.length ? recentEvents.join("\n") : "هنوز رویدادی ثبت نشده."}`;
   return message
     ? edit(chat, message, text, markup([back]))
     : send(chat, text, markup([back]));
@@ -229,6 +241,59 @@ async function callback(cb: any, updateId?: number) {
   if (data === "group") return showGroup(chat, message);
   if (data === "status") return showStatus(chat, message);
   if (data === "test") return showTest(chat, message);
+  if (data === "latest_digest") {
+    const s = await settings();
+    const groupId = String(s.target_group_id || "");
+    if (!groupId) {
+      return edit(
+        chat,
+        message,
+        "اول گروه مقصد را از بخش تنظیمات ثبت کن.",
+        markup([back]),
+      );
+    }
+    const { data: digest, error } = await supabase
+      .from("bk_digests")
+      .select("summary_html,period_start,period_end,sent_at")
+      .eq("status", "sent")
+      .order("period_end", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) throw error;
+    if (!digest?.summary_html) {
+      return edit(
+        chat,
+        message,
+        "هنوز خلاصهٔ خبری ساعتی در گروه ارسال نشده است.",
+        markup([back]),
+      );
+    }
+    const sent = await tg("sendMessage", {
+      chat_id: groupId,
+      text: digest.summary_html,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+    await logEvent({
+      eventType: sent?.ok
+        ? "digest_manual_resent"
+        : "digest_manual_resend_failed",
+      level: sent?.ok ? "info" : "error",
+      updateId,
+      summary: sent?.ok
+        ? "مدیر آخرین خلاصهٔ خبری را دوباره به گروه فرستاد."
+        : "ارسال دوبارهٔ خلاصهٔ خبری ناموفق بود.",
+      details: { error_code: sent?.error_code ?? null },
+    });
+    return edit(
+      chat,
+      message,
+      sent?.ok
+        ? "✅ آخرین خلاصه به گروه فرستاده شد؛ برای این کار درخواست Gemini مصرف نشد."
+        : `❌ ارسال نشد: ${esc(sent?.description ?? "خطای تلگرام")}`,
+      markup([back]),
+    );
+  }
   if (data === "add_channel") {
     await setState("channel");
     return edit(

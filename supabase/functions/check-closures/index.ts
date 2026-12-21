@@ -683,6 +683,7 @@ Deno.serve(async (request) => {
             channel_id: channel.id,
             message_id: message.id,
             message_url: message.url,
+            published_at: message.publishedAt,
             text: message.text,
             text_hash: hash,
             matched: isCandidate,
