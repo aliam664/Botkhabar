@@ -21,6 +21,7 @@ create table if not exists public.bk_processed_messages (
   channel_id          bigint not null references public.bk_channels(id) on delete cascade,
   message_id          bigint not null,
   message_url         text,
+  published_at        timestamptz,
   text                text,
   text_hash           text,                     -- sha256 of normalized text (cross-channel dedup)
   matched             boolean not null default false,
@@ -33,6 +34,30 @@ create table if not exists public.bk_processed_messages (
 
 create index if not exists bk_processed_messages_hash_idx
   on public.bk_processed_messages (text_hash, created_at);
+
+-- Hourly AI digests; only service-role Edge Functions can access these rows.
+create table if not exists public.bk_digests (
+  id bigint generated always as identity primary key,
+  period_start timestamptz not null,
+  period_end timestamptz not null,
+  status text not null default 'processing'
+    check (status in ('processing', 'ready', 'sent', 'no_news', 'error', 'delivery_error')),
+  source_count integer not null default 0,
+  source_message_ids bigint[] not null default '{}',
+  summary_html text,
+  api_calls integer not null default 0,
+  prompt_tokens integer not null default 0,
+  output_tokens integer not null default 0,
+  telegram_message_id bigint,
+  error text,
+  sent_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (period_start, period_end),
+  check (period_end > period_start)
+);
+create index if not exists bk_digests_recent_idx
+  on public.bk_digests (period_end desc);
 
 -- Announcements actually sent to the group
 create table if not exists public.bk_announcements (
@@ -48,6 +73,8 @@ create table if not exists public.bk_announcements (
   scope                text,
   affected_areas       text[] not null default '{}',
   effective_time       text,
+  effective_end_date   date,
+  is_confirmed         boolean not null default true,
   announcement_type    text not null default 'new' check (announcement_type in ('new', 'update')),
   status               text not null default 'sent', -- sent|failed
   error                text,
@@ -105,6 +132,7 @@ on conflict (key) do nothing;
 -- (which bypasses RLS), so no anon/authenticated policies are needed.
 alter table public.bk_channels            enable row level security;
 alter table public.bk_processed_messages  enable row level security;
+alter table public.bk_digests              enable row level security;
 alter table public.bk_announcements       enable row level security;
 alter table public.bk_settings            enable row level security;
 alter table public.bk_bot_state           enable row level security;
