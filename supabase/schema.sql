@@ -73,6 +73,8 @@ create table if not exists public.bk_announcements (
   scope                text,
   affected_areas       text[] not null default '{}',
   effective_time       text,
+  effective_end_date   date,
+  is_confirmed         boolean not null default true,
   announcement_type    text not null default 'new' check (announcement_type in ('new', 'update')),
   status               text not null default 'sent', -- sent|failed
   error                text,

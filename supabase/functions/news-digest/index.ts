@@ -39,6 +39,7 @@ function json(data: unknown, status = 200) {
 }
 function escapeHtml(text: string) {
   return text
+    .replace(/@/g, "@\u200B")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
